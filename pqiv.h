@@ -186,6 +186,9 @@ extern gdouble current_scale_level;
 // Load a file from disc/memory/network
 GInputStream *image_loader_stream_file(file_t *file, GError **error_pointer);
 
+// Install a GdkPixbuf as a loaded gdkpixbuf file (FILTER_OUTPUT / shm path; no PNG round-trip)
+gboolean file_type_gdkpixbuf_install_pixbuf(file_t *file, GdkPixbuf *pixbuf, GError **error_pointer);
+
 // Create a GFile for a file's name (We have a wrapper to support names with colons)
 GFile *gfile_for_commandline_arg(const char *parameter);
 

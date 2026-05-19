@@ -15,7 +15,7 @@ BINDIR=$(PREFIX)/bin
 MANDIR=$(PREFIX)/share/man
 EXECUTABLE_EXTENSION=
 PKG_CONFIG=$(CROSS)pkg-config
-OBJECTS=pqiv.o lib/strnatcmp.o lib/bostree.o lib/filebuffer.o lib/config_parser.o lib/thumbnailcache.o
+OBJECTS=pqiv.o lib/strnatcmp.o lib/bostree.o lib/filebuffer.o lib/config_parser.o lib/thumbnailcache.o lib/pqiv_pipe_format.o lib/pqiv_shm_filter.o lib/pqiv_filter_profile.o
 HEADERS=pqiv.h lib/bostree.h lib/filebuffer.h lib/strnatcmp.h
 BACKENDS=gdkpixbuf
 EXTRA_DEFS=
@@ -171,8 +171,11 @@ CFLAGS_REAL=$(PQIV_WARNING_FLAGS) $(PQIV_VERSION_FLAG) $(CFLAGS) $(DEBUG_CFLAGS)
 LDLIBS_REAL=$(shell $(PKG_CONFIG) --libs "$(LIBS)") $(LDLIBS)
 LDFLAGS_REAL=$(LDFLAGS)
 
+TEST_BINS=tests/test_pipe_format tests/test_rgbashm
+TOOLS=tools/rgbashm_stub
+
 all: pqiv$(EXECUTABLE_EXTENSION) pqiv.desktop $(SHARED_OBJECTS)
-.PHONY: get_libs get_available_backends _build_variables clean distclean install uninstall all
+.PHONY: get_libs get_available_backends _build_variables clean distclean install uninstall all check tools
 .SECONDARY:
 
 pqiv$(EXECUTABLE_EXTENSION): $(OBJECTS)
@@ -278,8 +281,26 @@ pqiv.app.tmp/Contents/Info.plist: $(HEADERS)
 		echo '</array></dict></array></dict></plist>'; \
 	) > $@
 
+tests/test_pipe_format: tests/test_pipe_format.o lib/pqiv_pipe_format.o
+	$(SILENT_CCLD) $(CROSS)$(CC) $(CPPFLAGS) -o $@ $+ $(shell $(PKG_CONFIG) --libs glib-2.0)
+
+tests/test_rgbashm: tests/test_rgbashm.o lib/pqiv_shm_filter.o
+	$(SILENT_CCLD) $(CROSS)$(CC) $(CPPFLAGS) -o $@ $+ $(shell $(PKG_CONFIG) --libs glib-2.0 gdk-pixbuf-2.0 cairo) -lm
+
+tools/rgbashm_stub: tools/rgbashm_stub.c
+	$(SILENT_CCLD) $(CROSS)$(CC) $(CPPFLAGS) $(PQIV_WARNING_FLAGS) -o $@ $<
+
+tests/%.o: $(SOURCEDIR)tests/%.c
+	@[ -d tests ] || mkdir -p tests || true
+	$(SILENT_CC) $(CROSS)$(CC) $(CPPFLAGS) -I"$(SOURCEDIR)" -c -o $@ $(CFLAGS_REAL) $<
+
+check: $(TEST_BINS)
+	@for t in $(TEST_BINS); do echo " RUN  $$t"; ./$$t || exit 1; done
+
+tools: $(TOOLS)
+
 clean:
-	rm -f pqiv$(EXECUTABLE_EXTENSION) *.o backends/*.o backends/*.so lib/*.o backends/initializer-*.c pqiv.desktop
+	rm -f pqiv$(EXECUTABLE_EXTENSION) *.o backends/*.o backends/*.so lib/*.o backends/initializer-*.c pqiv.desktop $(TEST_BINS) tests/*.o $(TOOLS)
 
 distclean: clean
 	rm -f config.make

@@ -15,4 +15,6 @@ jobs:
     - name: make
       run: make
     - name: check
+      run: make check
+    - name: version
       run: ./pqiv --version

@@ -23,6 +23,9 @@
 #include "lib/config_parser.h"
 #include "lib/thumbnailcache.h"
 #include "lib/strnatcmp.h"
+#include "lib/pqiv_pipe_format.h"
+#include "lib/pqiv_shm_filter.h"
+#include "lib/pqiv_filter_profile.h"
 #include <cairo/cairo.h>
 #include <gio/gio.h>
 #include <glib/gstdio.h>
@@ -3567,6 +3570,318 @@ gpointer apply_external_image_filter_image_writer_thread(gpointer data) {/*{{{*/
 	cairo_surface_destroy(surface);
 	return NULL;
 }/*}}}*/
+static gboolean apply_external_image_filter_child_exited_ok(gint wait_status) {/*{{{*/
+	#ifdef _WIN32
+		return wait_status == 0;
+	#else
+		return WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0;
+	#endif
+}/*}}}*/
+static void apply_external_image_filter_insert_png_bytes(
+		const gchar *shell_command,
+		gchar *image_data,
+		gsize image_data_length,
+		BOSNode *current_file_node_at_start,
+		pqiv_filter_profile_t *profile
+) {/*{{{*/
+	if(current_file_node_at_start != current_file_node) {
+		g_free(image_data);
+		if(profile != NULL) {
+			pqiv_filter_profile_finish(profile);
+		}
+		return;
+	}
+
+	file_t *new_image = g_slice_new0(file_t);
+	new_image->display_name = g_strdup_printf("%s [Output of `%s`]", CURRENT_FILE->display_name, shell_command);
+	if(option_sort) {
+		new_image->sort_name = g_strdup_printf("%s;%s", CURRENT_FILE->sort_name, shell_command);
+	}
+	new_image->file_name = g_strdup("-");
+	new_image->file_type = &file_type_handlers[0];
+	new_image->file_flags = FILE_FLAGS_MEMORY_IMAGE;
+	new_image->file_data = g_bytes_new_take(image_data, image_data_length);
+	g_mutex_init(&new_image->lock);
+
+	BOSNode *loaded_file = new_image->file_type->alloc_fn(FILTER_OUTPUT, new_image);
+	absolute_image_movement(bostree_node_weak_ref(loaded_file));
+	if(profile != NULL) {
+		pqiv_filter_profile_mark(profile, &profile->insert_us);
+		pqiv_filter_profile_finish(profile);
+	}
+}/*}}}*/
+static void apply_external_image_filter_insert_pixbuf(
+		const gchar *shell_command,
+		GdkPixbuf *pixbuf,
+		BOSNode *current_file_node_at_start,
+		pqiv_filter_profile_t *profile
+) {/*{{{*/
+	if(current_file_node_at_start != current_file_node) {
+		g_object_unref(pixbuf);
+		if(profile != NULL) {
+			pqiv_filter_profile_finish(profile);
+		}
+		return;
+	}
+
+	file_t *new_image = g_slice_new0(file_t);
+	new_image->display_name = g_strdup_printf("%s [Output of `%s`]", CURRENT_FILE->display_name, shell_command);
+	if(option_sort) {
+		new_image->sort_name = g_strdup_printf("%s;%s", CURRENT_FILE->sort_name, shell_command);
+	}
+	new_image->file_name = g_strdup("-");
+	new_image->file_type = &file_type_handlers[0];
+	new_image->file_flags = FILE_FLAGS_MEMORY_IMAGE;
+	g_mutex_init(&new_image->lock);
+
+	BOSNode *loaded_file = new_image->file_type->alloc_fn(FILTER_OUTPUT, new_image);
+	GError *error_pointer = NULL;
+	if(!file_type_gdkpixbuf_install_pixbuf(new_image, pixbuf, &error_pointer)) {
+		g_printerr("Failed to install filtered image: %s\n",
+			error_pointer ? error_pointer->message : "unknown error");
+		g_clear_error(&error_pointer);
+		if(profile != NULL) {
+			pqiv_filter_profile_finish(profile);
+		}
+		return;
+	}
+	if(profile != NULL) {
+		pqiv_filter_profile_mark(profile, &profile->encode_us);
+	}
+
+	absolute_image_movement(bostree_node_weak_ref(loaded_file));
+	if(profile != NULL) {
+		pqiv_filter_profile_mark(profile, &profile->insert_us);
+		pqiv_filter_profile_finish(profile);
+	}
+}/*}}}*/
+static void apply_external_image_filter_pipe_png(const pqiv_pipe_parsed_t *parsed) {/*{{{*/
+	pqiv_filter_profile_t profile;
+	pqiv_filter_profile_begin(&profile, "png", parsed->shell_command);
+	pqiv_filter_profile_mark(&profile, &profile.prepare_us);
+	gchar *argv[4];
+	argv[0] = (gchar*)"/bin/sh";
+	argv[1] = (gchar*)"-c";
+	argv[2] = parsed->shell_command;
+	argv[3] = 0;
+
+	GError *error_pointer = NULL;
+	GPid child_pid;
+	gint child_stdin;
+	gint child_stdout;
+	BOSNode *current_file_node_at_start = bostree_node_weak_ref(current_file_node);
+
+	gchar **child_env = g_get_environ();
+	child_env = g_environ_setenv(child_env, "PQIV_PIPE_FORMAT", "png", TRUE);
+
+	if(!g_spawn_async_with_pipes(NULL, argv, child_env, G_SPAWN_DO_NOT_REAP_CHILD,
+		NULL, NULL, &child_pid, &child_stdin, &child_stdout, NULL, &error_pointer)
+	) {
+		g_printerr("Failed execute external command `%s': %s\n", argv[2], error_pointer->message);
+		g_clear_error(&error_pointer);
+		g_strfreev(child_env);
+		return;
+	}
+	g_strfreev(child_env);
+
+	g_thread_new("image-filter-writer", apply_external_image_filter_image_writer_thread, &child_stdin);
+
+	gchar *image_data;
+	gsize image_data_length;
+
+	GIOChannel *stdout_channel = g_io_channel_unix_new(child_stdout);
+	g_io_channel_set_encoding(stdout_channel, NULL, NULL);
+	if(g_io_channel_read_to_end(stdout_channel, &image_data, &image_data_length, &error_pointer) != G_IO_STATUS_NORMAL) {
+		g_printerr("Failed to load image from external command: %s\n", error_pointer->message);
+		g_clear_error(&error_pointer);
+		if(profile.enabled) {
+			pqiv_filter_profile_finish(&profile);
+		}
+	}
+	else {
+		pqiv_filter_profile_mark(&profile, &profile.child_wait_us);
+		gint status;
+		#ifdef _WIN32
+			WaitForSingleObject(child_pid, INFINITE);
+			DWORD exit_code = 0;
+			GetExitCodeProcess(child_pid, &exit_code);
+			status = (gint)exit_code;
+		#else
+			waitpid(child_pid, &status, 0);
+		#endif
+		g_spawn_close_pid(child_pid);
+
+		if(!apply_external_image_filter_child_exited_ok(status)) {
+			g_printerr("External command failed with exit status %d\n", status);
+			g_free(image_data);
+			if(profile.enabled) {
+				pqiv_filter_profile_finish(&profile);
+			}
+		}
+		else {
+			apply_external_image_filter_insert_png_bytes(
+				parsed->shell_command, image_data, image_data_length, current_file_node_at_start, &profile);
+		}
+	}
+	g_io_channel_unref(stdout_channel);
+}/*}}}*/
+#ifndef _WIN32
+static void apply_external_image_filter_pipe_shm(const pqiv_pipe_parsed_t *parsed) {/*{{{*/
+	pqiv_filter_profile_t profile;
+	pqiv_filter_profile_begin(&profile, "shm", parsed->shell_command);
+	gchar *argv[4];
+	argv[0] = (gchar*)"/bin/sh";
+	argv[1] = (gchar*)"-c";
+	argv[2] = parsed->shell_command;
+	argv[3] = 0;
+
+	GError *error_pointer = NULL;
+	BOSNode *current_file_node_at_start = bostree_node_weak_ref(current_file_node);
+
+	D_LOCK(file_tree);
+	cairo_surface_t *surface = get_scaled_image_surface_for_current_image();
+	pqiv_filter_profile_mark(&profile, &profile.prepare_us);
+	if(!surface) {
+		D_UNLOCK(file_tree);
+		g_printerr("Failed to prepare image for shared-memory filter.\n");
+		if(profile.enabled) {
+			pqiv_filter_profile_finish(&profile);
+		}
+		return;
+	}
+	guint image_width = (guint)cairo_image_surface_get_width(surface);
+	guint image_height = (guint)cairo_image_surface_get_height(surface);
+	D_UNLOCK(file_tree);
+
+	pqiv_shm_segment_t *seg = pqiv_shm_create(image_width, image_height, PQIV_RGBASHM_PIXEL_RGBA8);
+	if(seg == NULL) {
+		cairo_surface_destroy(surface);
+		g_printerr("Failed to allocate shared-memory segment for filter.\n");
+		if(profile.enabled) {
+			pqiv_filter_profile_finish(&profile);
+		}
+		return;
+	}
+
+	if(!pqiv_surface_write_rgba8_to_shm(surface, seg)) {
+		cairo_surface_destroy(surface);
+		pqiv_shm_destroy(seg);
+		g_printerr("Failed to copy image into shared-memory segment.\n");
+		if(profile.enabled) {
+			pqiv_filter_profile_finish(&profile);
+		}
+		return;
+	}
+	cairo_surface_destroy(surface);
+	pqiv_filter_profile_mark(&profile, &profile.export_us);
+
+	pqiv_shm_set_status(seg, PQIV_RGBASHM_STATUS_READY);
+
+	gchar **child_env = pqiv_shm_build_child_environ(seg, "shm");
+	GPid child_pid;
+	gint child_stdin;
+	gint child_stdout;
+
+	if(!g_spawn_async_with_pipes(NULL, argv, child_env, G_SPAWN_DO_NOT_REAP_CHILD,
+		NULL, NULL, &child_pid, &child_stdin, &child_stdout, NULL, &error_pointer)
+	) {
+		g_printerr("Failed execute external command `%s': %s\n", argv[2], error_pointer->message);
+		g_clear_error(&error_pointer);
+		g_strfreev(child_env);
+		pqiv_shm_destroy(seg);
+		if(profile.enabled) {
+			pqiv_filter_profile_finish(&profile);
+		}
+		return;
+	}
+	g_strfreev(child_env);
+
+	close(child_stdin);
+	close(child_stdout);
+
+	gint status;
+	waitpid(child_pid, &status, 0);
+	g_spawn_close_pid(child_pid);
+	pqiv_filter_profile_mark(&profile, &profile.child_wait_us);
+
+	if(current_file_node_at_start != current_file_node) {
+		pqiv_shm_destroy(seg);
+		if(profile.enabled) {
+			pqiv_filter_profile_finish(&profile);
+		}
+		return;
+	}
+
+	if(!apply_external_image_filter_child_exited_ok(status)) {
+		#ifdef _WIN32
+			g_printerr("External command failed with exit status %d\n", status);
+		#else
+			g_printerr("External command failed with exit status %d\n", WEXITSTATUS(status));
+		#endif
+		pqiv_shm_destroy(seg);
+		if(profile.enabled) {
+			pqiv_filter_profile_finish(&profile);
+		}
+		return;
+	}
+
+	if(pqiv_shm_get_status(seg) != PQIV_RGBASHM_STATUS_DONE_OK) {
+		g_printerr("Shared-memory filter did not report success (status %d).\n", pqiv_shm_get_status(seg));
+		pqiv_shm_destroy(seg);
+		if(profile.enabled) {
+			pqiv_filter_profile_finish(&profile);
+		}
+		return;
+	}
+
+	GdkPixbuf *pixbuf = pqiv_shm_to_pixbuf(seg);
+	if(pixbuf == NULL) {
+		pqiv_shm_destroy(seg);
+		g_printerr("Failed to read filtered image from shared memory.\n");
+		if(profile.enabled) {
+			pqiv_filter_profile_finish(&profile);
+		}
+		return;
+	}
+
+	/* gdk_pixbuf_new_from_data() does not copy pixels; copy before unmapping shm. */
+	GdkPixbuf *pixbuf_copy = gdk_pixbuf_copy(pixbuf);
+	g_object_unref(pixbuf);
+	pqiv_shm_destroy(seg);
+	pqiv_filter_profile_mark(&profile, &profile.import_us);
+	if(pixbuf_copy == NULL) {
+		g_printerr("Failed to copy filtered image from shared memory.\n");
+		if(profile.enabled) {
+			pqiv_filter_profile_finish(&profile);
+		}
+		return;
+	}
+
+	apply_external_image_filter_insert_pixbuf(
+		parsed->shell_command, pixbuf_copy, current_file_node_at_start, &profile);
+}/*}}}*/
+#endif
+static void apply_external_image_filter_pipe(const pqiv_pipe_parsed_t *parsed) {/*{{{*/
+	switch(parsed->format) {
+		case PQIV_PIPE_FORMAT_PNG:
+			apply_external_image_filter_pipe_png(parsed);
+			return;
+		case PQIV_PIPE_FORMAT_SHM:
+			#ifndef _WIN32
+				apply_external_image_filter_pipe_shm(parsed);
+			#else
+				g_printerr("Pipe format `shm' is not supported on Windows.\n");
+			#endif
+			return;
+		case PQIV_PIPE_FORMAT_PAM:
+		case PQIV_PIPE_FORMAT_PPM:
+			g_printerr("Pipe format `%s' is not supported yet.\n", pqiv_pipe_format_name(parsed->format));
+			return;
+		default:
+			g_printerr("Unknown pipe format in command.\n");
+			return;
+	}
+}/*}}}*/
 void apply_external_image_filter(gchar *external_filter) {/*{{{*/
 	gchar *argv[4];
 	argv[0] = (gchar*)"/bin/sh"; // Ok: These are not changed below
@@ -3633,70 +3948,13 @@ void apply_external_image_filter(gchar *external_filter) {/*{{{*/
 		g_string_free(marklist, TRUE);
 	}
 	else if(external_filter[0] == '|') {
-		// Pipe image into program, read image from its stdout
-		argv[2] = external_filter + 1;
-		GPid child_pid;
-		gint child_stdin;
-		gint child_stdout;
-		BOSNode *current_file_node_at_start = bostree_node_weak_ref(current_file_node);
-		if(!g_spawn_async_with_pipes(NULL, argv, NULL, G_SPAWN_DO_NOT_REAP_CHILD,
-			NULL, NULL, &child_pid, &child_stdin, &child_stdout, NULL, &error_pointer)
-		) {
-			g_printerr("Failed execute external command `%s': %s\n", argv[2], error_pointer->message);
-			g_clear_error(&error_pointer);
+		pqiv_pipe_parsed_t parsed;
+		if(!pqiv_parse_pipe_command(external_filter, &parsed)) {
+			g_printerr("Invalid pipe filter command `%s' (see doc/EXTERNAL_FILTER_PIPE.md).\n", external_filter);
 		}
 		else {
-			g_thread_new("image-filter-writer", apply_external_image_filter_image_writer_thread, &child_stdin);
-
-			gchar *image_data;
-			gsize image_data_length;
-
-			GIOChannel *stdin_channel = g_io_channel_unix_new(child_stdout);
-			g_io_channel_set_encoding(stdin_channel, NULL, NULL);
-			if(g_io_channel_read_to_end(stdin_channel, &image_data, &image_data_length, &error_pointer) != G_IO_STATUS_NORMAL) {
-				g_printerr("Failed to load image from external command: %s\n", error_pointer->message);
-				g_clear_error(&error_pointer);
-			}
-			else {
-				gint status;
-				#ifdef _WIN32
-					WaitForSingleObject(child_pid, INFINITE);
-					DWORD exit_code = 0;
-					GetExitCodeProcess(child_pid, &exit_code);
-					status = (gint)exit_code;
-				#else
-					waitpid(child_pid, &status, 0);
-				#endif
-				g_spawn_close_pid(child_pid);
-
-				if(current_file_node_at_start != current_file_node) {
-					// The user navigated away from this image. Abort.
-					g_free(image_data);
-				}
-				else if(status != 0) {
-					g_printerr("External command failed with exit status %d\n", status);
-					g_free(image_data);
-				}
-				else {
-					// We now have a new image in memory in the char buffer image_data. Construct a new file
-					// for the result, and load it
-					//
-					file_t *new_image = g_slice_new0(file_t);
-					new_image->display_name = g_strdup_printf("%s [Output of `%s`]", CURRENT_FILE->display_name, argv[2]);
-					if(option_sort) {
-						new_image->sort_name = g_strdup_printf("%s;%s", CURRENT_FILE->sort_name, argv[2]);
-					}
-					new_image->file_name = g_strdup("-");
-					new_image->file_type = &file_type_handlers[0];
-					new_image->file_flags = FILE_FLAGS_MEMORY_IMAGE;
-					new_image->file_data = g_bytes_new_take(image_data, image_data_length);
-					g_mutex_init(&new_image->lock);
-
-					BOSNode *loaded_file = new_image->file_type->alloc_fn(FILTER_OUTPUT, new_image);
-					absolute_image_movement(bostree_node_weak_ref(loaded_file));
-				}
-			}
-			g_io_channel_unref(stdin_channel);
+			apply_external_image_filter_pipe(&parsed);
+			pqiv_pipe_parsed_clear(&parsed);
 		}
 	}
 	else {

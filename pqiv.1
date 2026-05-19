@@ -119,9 +119,12 @@ other commands. \fICOMMAND\fR is executed using the default shell processor.
 .PP
 If \fICOMMAND\fR begins with `>', its standard output is displayed in a popup window.
 .PP
-If \fICOMMAND\fR begins with `|', the current image is piped to its standard
-input, and its standard output is loaded as an image. This can be used to e.g.
-process images.
+If \fICOMMAND\fR begins with `|', the current image is piped to an external filter
+and the result is loaded as a new image. Legacy `\|command' is equivalent to
+`\|.png command' (PNG on stdin and stdout). `\|.shm command' passes the image in
+a POSIX shared-memory segment (rgbashm format) for in-place editing; see
+\fBdoc/EXTERNAL_FILTER_PIPE.md\fR and \fBdoc/RGBASHM.md\fR. Other transports use
+`\|.<format> <command>' with ASCII whitespace after the format name.
 .PP
 If \fICOMMAND\fR begins with `-', a list of currently marked images is piped to its
 standard input.
