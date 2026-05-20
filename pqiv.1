@@ -428,6 +428,18 @@ definition by prepending a backslash. Useful in conjunction with
 .BR clear_marks()
 Clear all marks.
 .TP
+.BR adjust_brightness(INT)
+Create a new in-memory image by adding \fIINT\fR percent brightness to the
+current image. Negative values darken the image.
+.TP
+.BR adjust_contrast(INT)
+Create a new in-memory image by stretching contrast around mid-gray by
+\fIINT\fR percent. Negative values reduce contrast.
+.TP
+.BR adjust_gamma(INT)
+Create a new in-memory image by applying a gamma-style mid-tone adjustment.
+Positive values brighten mid-tones; negative values darken them.
+.TP
 .BR command(STRING)
 Execute the given shell command. The syntax of the argument is the same as for
 the \fB\-\-command\-1\fR option.

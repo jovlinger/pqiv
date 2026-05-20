@@ -28,6 +28,7 @@
 #include <glib/gstdio.h>
 #include <errno.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -73,6 +74,7 @@
 #else
 	#define PQIV_VERSION_DEBUG ""
 #endif
+#define PQIV_VERSION_PIXEL_OPS "-pixelops"
 
 #if defined(__clang__) || defined(__GNUC__)
 	#define UNUSED_FUNCTION __attribute__((unused))
@@ -733,6 +735,9 @@ const struct pqiv_action_descriptor {
 	{ "move_window", PARAMETER_2SHORT },
 	{ "toggle_background_pattern", PARAMETER_INT },
 	{ "toggle_negate_mode", PARAMETER_INT },
+	{ "adjust_brightness", PARAMETER_INT },
+	{ "adjust_contrast", PARAMETER_INT },
+	{ "adjust_gamma", PARAMETER_INT },
 	{ "toggle_mark", PARAMETER_NONE },
 	{ "clear_marks", PARAMETER_NONE },
 	{ NULL, 0 }
@@ -1323,7 +1328,7 @@ void parse_configuration_file() {/*{{{*/
 }/*}}}*/
 void parse_command_line() {/*{{{*/
 	GOptionContext *parser = g_option_context_new("FILES");
-	g_option_context_set_summary(parser, "Powerful quick image viewer\npqiv version " PQIV_VERSION PQIV_VERSION_DEBUG " by Phillip Berndt");
+	g_option_context_set_summary(parser, "Powerful quick image viewer\npqiv version " PQIV_VERSION PQIV_VERSION_PIXEL_OPS PQIV_VERSION_DEBUG " by Phillip Berndt");
 	g_option_context_set_help_enabled(parser, TRUE);
 	g_option_context_set_ignore_unknown_options(parser, FALSE);
 	g_option_context_add_main_entries(parser, options, NULL);
@@ -3482,6 +3487,181 @@ void transform_current_image(cairo_matrix_t *transformation) {/*{{{*/
 	main_window_adjust_for_image();
 
 	gtk_widget_queue_draw(GTK_WIDGET(main_window));
+}/*}}}*/
+typedef struct {
+	cairo_surface_t *surface;
+} pqiv_memory_surface_private_t;
+
+void file_type_memory_surface_free(file_t *file) {/*{{{*/
+	pqiv_memory_surface_private_t *private = (pqiv_memory_surface_private_t *)file->private;
+	if(private->surface != NULL) {
+		cairo_surface_destroy(private->surface);
+		private->surface = NULL;
+	}
+	g_slice_free(pqiv_memory_surface_private_t, private);
+}/*}}}*/
+void file_type_memory_surface_load(file_t *file, GInputStream *data, GError **error_pointer) {/*{{{*/
+	(void)data;
+	(void)error_pointer;
+	pqiv_memory_surface_private_t *private = (pqiv_memory_surface_private_t *)file->private;
+	file->width = cairo_image_surface_get_width(private->surface);
+	file->height = cairo_image_surface_get_height(private->surface);
+	file->is_loaded = TRUE;
+}/*}}}*/
+void file_type_memory_surface_draw(file_t *file, cairo_t *cr) {/*{{{*/
+	pqiv_memory_surface_private_t *private = (pqiv_memory_surface_private_t *)file->private;
+	cairo_set_source_surface(cr, private->surface, 0, 0);
+	apply_interpolation_quality(cr);
+	cairo_paint(cr);
+}/*}}}*/
+static file_type_handler_t memory_surface_file_type_handler = {
+	.file_types_handled = NULL,
+	.alloc_fn = NULL,
+	.free_fn = file_type_memory_surface_free,
+	.load_fn = file_type_memory_surface_load,
+	.unload_fn = NULL,
+	.animation_initialize_fn = NULL,
+	.animation_next_frame_fn = NULL,
+	.draw_fn = file_type_memory_surface_draw,
+};
+
+static uint8_t adjust_lut_clamp(double value) {/*{{{*/
+	if(value <= 0.) {
+		return 0;
+	}
+	if(value >= 255.) {
+		return 255;
+	}
+	return (uint8_t)(value + 0.5);
+}/*}}}*/
+static void build_brightness_lut(uint8_t lut[256], gint amount) {/*{{{*/
+	double offset = 255. * amount / 100.;
+	for(int i = 0; i < 256; i++) {
+		lut[i] = adjust_lut_clamp(i + offset);
+	}
+}/*}}}*/
+static void build_contrast_lut(uint8_t lut[256], gint amount) {/*{{{*/
+	double factor = (100. + amount) / 100.;
+	for(int i = 0; i < 256; i++) {
+		lut[i] = adjust_lut_clamp((i - 127.5) * factor + 127.5);
+	}
+}/*}}}*/
+static void build_gamma_lut(uint8_t lut[256], gint amount) {/*{{{*/
+	if(amount <= -100) {
+		amount = -99;
+	}
+	double exponent = 1. + amount / 100.;
+	for(int i = 0; i < 256; i++) {
+		double normalized = i / 255.;
+		lut[i] = adjust_lut_clamp(255. * pow(normalized, 1. / exponent));
+	}
+}/*}}}*/
+static uint8_t unpremultiply_channel(uint8_t channel, uint8_t alpha) {/*{{{*/
+	if(alpha == 0) {
+		return 0;
+	}
+	if(alpha == 255) {
+		return channel;
+	}
+	return (uint8_t)(((unsigned)channel * 255u + (unsigned)alpha / 2u) / (unsigned)alpha);
+}/*}}}*/
+static uint8_t premultiply_channel(uint8_t channel, uint8_t alpha) {/*{{{*/
+	if(alpha == 255) {
+		return channel;
+	}
+	return (uint8_t)(((unsigned)channel * (unsigned)alpha + 127u) / 255u);
+}/*}}}*/
+static cairo_surface_t *adjust_surface_with_lut(cairo_surface_t *source, const uint8_t lut[256]) {/*{{{*/
+	if(source == NULL || cairo_surface_get_type(source) != CAIRO_SURFACE_TYPE_IMAGE) {
+		return NULL;
+	}
+	if(cairo_image_surface_get_format(source) != CAIRO_FORMAT_ARGB32) {
+		return NULL;
+	}
+
+	cairo_surface_flush(source);
+	int width = cairo_image_surface_get_width(source);
+	int height = cairo_image_surface_get_height(source);
+	cairo_surface_t *target = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+	if(cairo_surface_status(target) != CAIRO_STATUS_SUCCESS) {
+		cairo_surface_destroy(target);
+		return NULL;
+	}
+
+	const unsigned char *src = cairo_image_surface_get_data(source);
+	unsigned char *dst = cairo_image_surface_get_data(target);
+	int src_stride = cairo_image_surface_get_stride(source);
+	int dst_stride = cairo_image_surface_get_stride(target);
+
+	for(int y = 0; y < height; y++) {
+		const uint32_t *src_row = (const uint32_t *)(const void *)(src + (size_t)y * (size_t)src_stride);
+		uint32_t *dst_row = (uint32_t *)(void *)(dst + (size_t)y * (size_t)dst_stride);
+		for(int x = 0; x < width; x++) {
+			uint32_t pixel = src_row[x];
+			uint8_t alpha = (uint8_t)(pixel >> 24);
+			uint8_t red = (uint8_t)(pixel >> 16);
+			uint8_t green = (uint8_t)(pixel >> 8);
+			uint8_t blue = (uint8_t)pixel;
+
+			red = premultiply_channel(lut[unpremultiply_channel(red, alpha)], alpha);
+			green = premultiply_channel(lut[unpremultiply_channel(green, alpha)], alpha);
+			blue = premultiply_channel(lut[unpremultiply_channel(blue, alpha)], alpha);
+			dst_row[x] = ((uint32_t)alpha << 24) | ((uint32_t)red << 16) | ((uint32_t)green << 8) | blue;
+		}
+	}
+
+	cairo_surface_mark_dirty(target);
+	return target;
+}/*}}}*/
+void adjust_current_image(gint amount, void (*build_lut)(uint8_t lut[256], gint amount), const gchar *label) {/*{{{*/
+	if(!is_current_file_loaded()) {
+		return;
+	}
+
+	uint8_t lut[256];
+	build_lut(lut, amount);
+
+	D_LOCK(file_tree);
+	cairo_surface_t *source = get_scaled_image_surface_for_current_image();
+	BOSNode *current_file_node_at_start = bostree_node_weak_ref(current_file_node);
+	D_UNLOCK(file_tree);
+
+	if(source == NULL) {
+		g_printerr("Failed to prepare image for %s adjustment.\n", label);
+		return;
+	}
+
+	cairo_surface_t *adjusted = adjust_surface_with_lut(source, lut);
+	cairo_surface_destroy(source);
+	if(adjusted == NULL) {
+		g_printerr("Failed to apply %s adjustment.\n", label);
+		return;
+	}
+
+	if(current_file_node_at_start != current_file_node) {
+		cairo_surface_destroy(adjusted);
+		return;
+	}
+
+	file_t *new_image = g_slice_new0(file_t);
+	new_image->display_name = g_strdup_printf("%s [%s %+d]", CURRENT_FILE->display_name, label, amount);
+	if(option_sort) {
+		new_image->sort_name = g_strdup_printf("%s;%s %+d", CURRENT_FILE->sort_name, label, amount);
+	}
+	new_image->file_name = g_strdup("-");
+	new_image->file_type = &memory_surface_file_type_handler;
+	new_image->file_flags = FILE_FLAGS_MEMORY_IMAGE;
+	new_image->file_data = g_bytes_new_static("", 0);
+	new_image->width = cairo_image_surface_get_width(adjusted);
+	new_image->height = cairo_image_surface_get_height(adjusted);
+	new_image->is_loaded = TRUE;
+	new_image->private = g_slice_new0(pqiv_memory_surface_private_t);
+	((pqiv_memory_surface_private_t *)new_image->private)->surface = adjusted;
+	g_mutex_init(&new_image->lock);
+
+	BOSNode *loaded_file = load_images_handle_parameter_add_file(FILTER_OUTPUT, new_image);
+	absolute_image_movement(bostree_node_weak_ref(loaded_file));
+	UPDATE_INFO_TEXT("%s %+d", label, amount);
 }/*}}}*/
 #ifndef CONFIGURED_WITHOUT_EXTERNAL_COMMANDS /* option --without-external-commands: Do not include support for calling external programs */
 gchar *apply_external_image_filter_prepare_command(gchar *command) { /*{{{*/
@@ -6661,6 +6841,18 @@ void action(pqiv_action_t action_id, pqiv_action_parameter_t parameter) {/*{{{*/
 			gtk_widget_queue_draw(GTK_WIDGET(main_window));
 			break;
 
+		case ACTION_ADJUST_BRIGHTNESS:
+			adjust_current_image(parameter.pint, build_brightness_lut, "Brightness");
+			break;
+
+		case ACTION_ADJUST_CONTRAST:
+			adjust_current_image(parameter.pint, build_contrast_lut, "Contrast");
+			break;
+
+		case ACTION_ADJUST_GAMMA:
+			adjust_current_image(parameter.pint, build_gamma_lut, "Gamma");
+			break;
+
 #ifndef CONFIGURED_WITHOUT_MONTAGE_MODE
 		case ACTION_MONTAGE_MODE_SHIFT_Y_ROWS:
 			if(application_mode != MONTAGE) {
@@ -7462,7 +7654,7 @@ gboolean initialize_gui_or_quit_callback(gpointer user_data) {/*{{{*/
 	return FALSE;
 }/*}}}*/
 gboolean help_show_version(const gchar *option_name, const gchar *value, gpointer data, GError **error) {/*{{{*/
-	g_print("pqiv " PQIV_VERSION "\n");
+	g_print("pqiv " PQIV_VERSION PQIV_VERSION_PIXEL_OPS PQIV_VERSION_DEBUG "\n");
 	exit(0);
 	return FALSE;
 }
