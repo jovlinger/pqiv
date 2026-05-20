@@ -1,0 +1,6 @@
+*.o
+*~
+
+# final deliverables shouldn't be built here. oh well
+pqiv
+pqiv.desktop
