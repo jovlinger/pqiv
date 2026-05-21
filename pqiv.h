@@ -154,6 +154,10 @@ typedef double (*file_type_animation_next_frame_fn_t)(file_t *file);
 // Draw the current view to a cairo context
 typedef void (*file_type_draw_fn_t)(file_t *file, cairo_t *cr);
 
+// Replace the current loaded image surface with a new ARGB32 surface.
+// Optional. Takes ownership of surface on success.
+typedef gboolean (*file_type_replace_surface_fn_t)(file_t *file, cairo_surface_t *surface);
+
 struct file_type_handler_struct_t {
 	// All files will be filtered with this filter. If it lets it pass,
 	// a handler is assigned to a file. If none do, the file is
@@ -170,6 +174,7 @@ struct file_type_handler_struct_t {
 	file_type_animation_initialize_fn_t animation_initialize_fn;
 	file_type_animation_next_frame_fn_t animation_next_frame_fn;
 	file_type_draw_fn_t draw_fn;
+	file_type_replace_surface_fn_t replace_surface_fn;
 };
 
 // Initialization function: Tell pqiv about a backend

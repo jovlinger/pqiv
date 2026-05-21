@@ -265,6 +265,33 @@ void file_type_gdkpixbuf_draw(file_t *file, cairo_t *cr) {/*{{{*/
 	apply_interpolation_quality(cr);
 	cairo_paint(cr);
 }/*}}}*/
+gboolean file_type_gdkpixbuf_replace_surface(file_t *file, cairo_surface_t *surface) {/*{{{*/
+	if(surface == NULL || cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+		return FALSE;
+	}
+
+	file_private_data_gdkpixbuf_t *private = (file_private_data_gdkpixbuf_t *)file->private;
+	cairo_surface_t *old_surface = private->image_surface;
+	private->image_surface = surface;
+	file->width = cairo_image_surface_get_width(surface);
+	file->height = cairo_image_surface_get_height(surface);
+	file->file_flags &= ~FILE_FLAGS_ANIMATION;
+
+	if(private->pixbuf_animation != NULL) {
+		g_object_unref(private->pixbuf_animation);
+		private->pixbuf_animation = NULL;
+	}
+	if(private->animation_iter != NULL) {
+		g_object_unref(private->animation_iter);
+		private->animation_iter = NULL;
+	}
+	if(old_surface != NULL) {
+		cairo_surface_destroy(old_surface);
+	}
+
+	file->is_loaded = TRUE;
+	return TRUE;
+}/*}}}*/
 
 void file_type_gdkpixbuf_initializer(file_type_handler_t *info) {/*{{{*/
 	// Fill the file filter pattern
@@ -290,5 +317,6 @@ void file_type_gdkpixbuf_initializer(file_type_handler_t *info) {/*{{{*/
 	info->animation_initialize_fn  =  file_type_gdkpixbuf_animation_initialize;
 	info->animation_next_frame_fn  =  file_type_gdkpixbuf_animation_next_frame;
 	info->draw_fn                  =  file_type_gdkpixbuf_draw;
+	info->replace_surface_fn       =  file_type_gdkpixbuf_replace_surface;
 }/*}}}*/
 /* }}} */

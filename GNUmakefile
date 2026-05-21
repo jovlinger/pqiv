@@ -8,7 +8,7 @@ DESTDIR=
 GTK_VERSION=0
 PQIV_WARNING_FLAGS=-Wall -Wextra -Wfloat-equal -Wpointer-arith -Wcast-align -Wstrict-overflow=1 -Wwrite-strings -Waggregate-return -Wunreachable-code -Wno-unused-parameter
 LDLIBS=-lm
-PREFIX=/usr
+PREFIX=/usr/local
 EPREFIX=$(PREFIX)
 LIBDIR=$(PREFIX)/lib
 BINDIR=$(PREFIX)/bin
@@ -172,7 +172,7 @@ LDLIBS_REAL=$(shell $(PKG_CONFIG) --libs "$(LIBS)") $(LDLIBS)
 LDFLAGS_REAL=$(LDFLAGS)
 
 all: pqiv$(EXECUTABLE_EXTENSION) pqiv.desktop $(SHARED_OBJECTS)
-.PHONY: get_libs get_available_backends _build_variables clean distclean install uninstall all
+.PHONY: get_libs get_available_backends _build_variables clean distclean install uninstall all check check-pixelops-dimensions check-pixelops-effect check-pixelops-keybindings
 .SECONDARY:
 
 pqiv$(EXECUTABLE_EXTENSION): $(OBJECTS)
@@ -283,6 +283,17 @@ clean:
 
 distclean: clean
 	rm -f config.make
+
+check-pixelops-dimensions: pqiv$(EXECUTABLE_EXTENSION)
+	PQIV=./pqiv$(EXECUTABLE_EXTENSION) $(SOURCEDIR)tests/test_pixelops_dimensions.sh
+
+check-pixelops-effect: pqiv$(EXECUTABLE_EXTENSION)
+	PQIV=./pqiv$(EXECUTABLE_EXTENSION) $(SOURCEDIR)tests/test_pixelops_effect.sh
+
+check-pixelops-keybindings: pqiv$(EXECUTABLE_EXTENSION)
+	PQIV=./pqiv$(EXECUTABLE_EXTENSION) $(SOURCEDIR)tests/test_pixelops_keybindings.sh
+
+check: check-pixelops-dimensions check-pixelops-effect check-pixelops-keybindings
 
 get_libs:
 	$(info LIBS: $(LIBS))

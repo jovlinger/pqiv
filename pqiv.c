@@ -567,7 +567,12 @@ static const struct default_key_bindings_struct {
 	{ DEFAULT, KEY_BINDING_VALUE(0 , GDK_CONTROL_MASK , GDK_KEY_o                ), ACTION_CLEAR_MARKS                     , { 0   }},
 #endif
 	{ DEFAULT, KEY_BINDING_VALUE(0 , 0                , GDK_KEY_s                ), ACTION_TOGGLE_SLIDESHOW                , { 0   }},
-	{ DEFAULT, KEY_BINDING_VALUE(0 , 0                , GDK_KEY_b                ), ACTION_TOGGLE_BACKGROUND_PATTERN       , { 0   }},
+	{ DEFAULT, KEY_BINDING_VALUE(0 , 0                , GDK_KEY_b                ), ACTION_ADJUST_BRIGHTNESS               , { 10  }},
+	{ DEFAULT, KEY_BINDING_VALUE(0 , 0                , GDK_KEY_B                ), ACTION_ADJUST_BRIGHTNESS               , { -10 }},
+	{ DEFAULT, KEY_BINDING_VALUE(0 , 0                , GDK_KEY_c                ), ACTION_ADJUST_CONTRAST                 , { 10  }},
+	{ DEFAULT, KEY_BINDING_VALUE(0 , 0                , GDK_KEY_C                ), ACTION_ADJUST_CONTRAST                 , { -10 }},
+	{ DEFAULT, KEY_BINDING_VALUE(0 , 0                , GDK_KEY_g                ), ACTION_ADJUST_GAMMA                    , { 10  }},
+	{ DEFAULT, KEY_BINDING_VALUE(0 , 0                , GDK_KEY_G                ), ACTION_ADJUST_GAMMA                    , { -10 }},
 	{ DEFAULT, KEY_BINDING_VALUE(0 , 0                , GDK_KEY_n                ), ACTION_TOGGLE_NEGATE_MODE              , { 0   }},
 	{ DEFAULT, KEY_BINDING_VALUE(0 , GDK_CONTROL_MASK , GDK_KEY_a                ), ACTION_HARDLINK_CURRENT_IMAGE          , { 0   }},
 	{ DEFAULT, KEY_BINDING_VALUE(0 , 0                , GDK_KEY_period           ), ACTION_ANIMATION_STEP                  , { 1   }},
@@ -3488,43 +3493,6 @@ void transform_current_image(cairo_matrix_t *transformation) {/*{{{*/
 
 	gtk_widget_queue_draw(GTK_WIDGET(main_window));
 }/*}}}*/
-typedef struct {
-	cairo_surface_t *surface;
-} pqiv_memory_surface_private_t;
-
-void file_type_memory_surface_free(file_t *file) {/*{{{*/
-	pqiv_memory_surface_private_t *private = (pqiv_memory_surface_private_t *)file->private;
-	if(private->surface != NULL) {
-		cairo_surface_destroy(private->surface);
-		private->surface = NULL;
-	}
-	g_slice_free(pqiv_memory_surface_private_t, private);
-}/*}}}*/
-void file_type_memory_surface_load(file_t *file, GInputStream *data, GError **error_pointer) {/*{{{*/
-	(void)data;
-	(void)error_pointer;
-	pqiv_memory_surface_private_t *private = (pqiv_memory_surface_private_t *)file->private;
-	file->width = cairo_image_surface_get_width(private->surface);
-	file->height = cairo_image_surface_get_height(private->surface);
-	file->is_loaded = TRUE;
-}/*}}}*/
-void file_type_memory_surface_draw(file_t *file, cairo_t *cr) {/*{{{*/
-	pqiv_memory_surface_private_t *private = (pqiv_memory_surface_private_t *)file->private;
-	cairo_set_source_surface(cr, private->surface, 0, 0);
-	apply_interpolation_quality(cr);
-	cairo_paint(cr);
-}/*}}}*/
-static file_type_handler_t memory_surface_file_type_handler = {
-	.file_types_handled = NULL,
-	.alloc_fn = NULL,
-	.free_fn = file_type_memory_surface_free,
-	.load_fn = file_type_memory_surface_load,
-	.unload_fn = NULL,
-	.animation_initialize_fn = NULL,
-	.animation_next_frame_fn = NULL,
-	.draw_fn = file_type_memory_surface_draw,
-};
-
 static uint8_t adjust_lut_clamp(double value) {/*{{{*/
 	if(value <= 0.) {
 		return 0;
@@ -3571,6 +3539,28 @@ static uint8_t premultiply_channel(uint8_t channel, uint8_t alpha) {/*{{{*/
 	}
 	return (uint8_t)(((unsigned)channel * (unsigned)alpha + 127u) / 255u);
 }/*}}}*/
+static guint64 hash_image_surface(cairo_surface_t *surface) {/*{{{*/
+	if(surface == NULL || cairo_surface_get_type(surface) != CAIRO_SURFACE_TYPE_IMAGE) {
+		return 0;
+	}
+
+	cairo_surface_flush(surface);
+	const unsigned char *data = cairo_image_surface_get_data(surface);
+	int width = cairo_image_surface_get_width(surface);
+	int height = cairo_image_surface_get_height(surface);
+	int stride = cairo_image_surface_get_stride(surface);
+	guint64 hash = 1469598103934665603ULL;
+
+	for(int y = 0; y < height; y++) {
+		const unsigned char *row = data + (size_t)y * (size_t)stride;
+		for(int x = 0; x < width * 4; x++) {
+			hash ^= row[x];
+			hash *= 1099511628211ULL;
+		}
+	}
+
+	return hash;
+}/*}}}*/
 static cairo_surface_t *adjust_surface_with_lut(cairo_surface_t *source, const uint8_t lut[256]) {/*{{{*/
 	if(source == NULL || cairo_surface_get_type(source) != CAIRO_SURFACE_TYPE_IMAGE) {
 		return NULL;
@@ -3613,8 +3603,26 @@ static cairo_surface_t *adjust_surface_with_lut(cairo_surface_t *source, const u
 	cairo_surface_mark_dirty(target);
 	return target;
 }/*}}}*/
+static cairo_surface_t *get_unscaled_image_surface_for_current_image() {/*{{{*/
+	cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, CURRENT_FILE->width, CURRENT_FILE->height);
+	if(cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+		cairo_surface_destroy(surface);
+		return NULL;
+	}
+
+	cairo_t *cr = cairo_create(surface);
+	cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+	draw_current_image_to_context(cr);
+	cairo_destroy(cr);
+	return surface;
+}/*}}}*/
 void adjust_current_image(gint amount, void (*build_lut)(uint8_t lut[256], gint amount), const gchar *label) {/*{{{*/
 	if(!is_current_file_loaded()) {
+		return;
+	}
+	if(CURRENT_FILE->file_type->replace_surface_fn == NULL) {
+		update_info_text("Current file type cannot be adjusted in memory");
+		info_text_queue_redraw();
 		return;
 	}
 
@@ -3622,8 +3630,8 @@ void adjust_current_image(gint amount, void (*build_lut)(uint8_t lut[256], gint 
 	build_lut(lut, amount);
 
 	D_LOCK(file_tree);
-	cairo_surface_t *source = get_scaled_image_surface_for_current_image();
-	BOSNode *current_file_node_at_start = bostree_node_weak_ref(current_file_node);
+	cairo_surface_t *source = get_unscaled_image_surface_for_current_image();
+	file_t *file = CURRENT_FILE;
 	D_UNLOCK(file_tree);
 
 	if(source == NULL) {
@@ -3632,35 +3640,36 @@ void adjust_current_image(gint amount, void (*build_lut)(uint8_t lut[256], gint 
 	}
 
 	cairo_surface_t *adjusted = adjust_surface_with_lut(source, lut);
-	cairo_surface_destroy(source);
 	if(adjusted == NULL) {
+		cairo_surface_destroy(source);
 		g_printerr("Failed to apply %s adjustment.\n", label);
 		return;
 	}
+	cairo_surface_destroy(source);
 
-	if(current_file_node_at_start != current_file_node) {
+	g_mutex_lock(&file->lock);
+	gboolean replaced = file->file_type->replace_surface_fn(file, adjusted);
+	g_mutex_unlock(&file->lock);
+	if(!replaced) {
 		cairo_surface_destroy(adjusted);
+		g_printerr("Failed to replace image surface for %s adjustment.\n", label);
 		return;
 	}
 
-	file_t *new_image = g_slice_new0(file_t);
-	new_image->display_name = g_strdup_printf("%s [%s %+d]", CURRENT_FILE->display_name, label, amount);
-	if(option_sort) {
-		new_image->sort_name = g_strdup_printf("%s;%s %+d", CURRENT_FILE->sort_name, label, amount);
+	invalidate_current_scaled_image_surface();
+	if(file->prerendered_view != NULL) {
+		cairo_surface_destroy(file->prerendered_view);
+		file->prerendered_view = NULL;
 	}
-	new_image->file_name = g_strdup("-");
-	new_image->file_type = &memory_surface_file_type_handler;
-	new_image->file_flags = FILE_FLAGS_MEMORY_IMAGE;
-	new_image->file_data = g_bytes_new_static("", 0);
-	new_image->width = cairo_image_surface_get_width(adjusted);
-	new_image->height = cairo_image_surface_get_height(adjusted);
-	new_image->is_loaded = TRUE;
-	new_image->private = g_slice_new0(pqiv_memory_surface_private_t);
-	((pqiv_memory_surface_private_t *)new_image->private)->surface = adjusted;
-	g_mutex_init(&new_image->lock);
-
-	BOSNode *loaded_file = load_images_handle_parameter_add_file(FILTER_OUTPUT, new_image);
-	absolute_image_movement(bostree_node_weak_ref(loaded_file));
+#ifndef CONFIGURED_WITHOUT_MONTAGE_MODE
+	if(file->thumbnail != NULL) {
+		cairo_surface_destroy(file->thumbnail);
+		file->thumbnail = NULL;
+	}
+#endif
+	current_image_drawn = FALSE;
+	main_window_adjust_for_image();
+	gtk_widget_queue_draw(GTK_WIDGET(main_window));
 	UPDATE_INFO_TEXT("%s %+d", label, amount);
 }/*}}}*/
 #ifndef CONFIGURED_WITHOUT_EXTERNAL_COMMANDS /* option --without-external-commands: Do not include support for calling external programs */
@@ -4120,12 +4129,42 @@ static void status_output() {/*{{{*/
 	if(!option_status_output) {
 		return;
 	}
+	gchar *file_name = NULL;
+	gint file_index = -1;
+	guint file_width = 0;
+	guint file_height = 0;
+	gboolean file_loaded = FALSE;
+
 	D_LOCK(file_tree);
 	if(file_tree_valid && current_file_node) {
-		printf("CURRENT_FILE_NAME=\"%s\"\nCURRENT_FILE_INDEX=%d\n\n", CURRENT_FILE->file_name, bostree_rank(current_file_node));
-		fflush(stdout);
+		file_name = g_strdup(CURRENT_FILE->file_name);
+		file_index = bostree_rank(current_file_node);
+		file_width = CURRENT_FILE->width;
+		file_height = CURRENT_FILE->height;
+		file_loaded = CURRENT_FILE->is_loaded;
 	}
 	D_UNLOCK(file_tree);
+
+	if(file_name != NULL) {
+		guint64 pixels_hash = 0;
+		guint64 display_pixels_hash = 0;
+		if(file_loaded) {
+			cairo_surface_t *surface = get_unscaled_image_surface_for_current_image();
+			if(surface != NULL) {
+				pixels_hash = hash_image_surface(surface);
+				cairo_surface_destroy(surface);
+			}
+			cairo_surface_t *display_surface = get_scaled_image_surface_for_current_image();
+			if(display_surface != NULL) {
+				display_pixels_hash = hash_image_surface(display_surface);
+				cairo_surface_destroy(display_surface);
+			}
+		}
+		printf("CURRENT_FILE_NAME=\"%s\"\nCURRENT_FILE_INDEX=%d\nCURRENT_FILE_WIDTH=%u\nCURRENT_FILE_HEIGHT=%u\nCURRENT_FILE_PIXELS_HASH=%" G_GUINT64_FORMAT "\nCURRENT_FILE_DISPLAY_PIXELS_HASH=%" G_GUINT64_FORMAT "\n\n",
+				file_name, file_index, file_width, file_height, pixels_hash, display_pixels_hash);
+		fflush(stdout);
+		g_free(file_name);
+	}
 #endif
 }/*}}}*/
 // }}}
